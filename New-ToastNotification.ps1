@@ -28,10 +28,17 @@
     non-user context it logs the reason and throws, because toast notifications can only be shown in the
     user session.
 
-    If a custom PowerShell script (Action3) is configured, the script will automatically download
-    SilentLauncher.exe to the working directory. The ToastRunPSScript protocol handler is then configured
-    to use SilentLauncher.exe to execute the target script, ensuring it runs completely silently without
-    flashing a PowerShell window when the user clicks the action button.
+    The working directory is the folder above the one this script runs from. When the script runs from
+    the user copy that Invoke-ToastNotification.ps1 stages, that is
+    %LOCALAPPDATA%\_Automation\Script\New-ToastNotification, so the log, the protocol handler .cmd files
+    and the downloaded images are written in the user's own profile. Everything the script writes stays
+    in the user context.
+
+    The protocol handlers use SilentLauncher.exe so the action buttons run completely silently without
+    flashing a console window. The script uses the copy that SYSTEM staged in
+    %LOCALAPPDATA%\_Automation\App\SilentLauncher, or SilentLauncher.exe in the working directory when
+    there is no staged copy. It never downloads SilentLauncher.exe itself. When neither copy exists the
+    protocol handlers run the .cmd files directly, and a console window may flash.
 
 .PARAMETER Config
     Path to the XML configuration file. Can be a local path or a URL. If not specified, defaults to
@@ -45,9 +52,11 @@
 .NOTES
     - Requires Windows 10/11.
     - Must run as the logged on user, not SYSTEM. The script throws if launched in a non-user context.
-    - Extensive logging is written to $env:ProgramData\_Automation\Script\New-ToastNotification\ToastNotification.log.
+    - Extensive logging is written to ToastNotification.log in the working directory, for example
+      $env:LOCALAPPDATA\_Automation\Script\New-ToastNotification\ToastNotification.log. The staging task
+      of Invoke-ToastNotification.ps1 moves it into the central log in ProgramData.
     - Learn More button functionality creates temporary files and registry entries for protocol handling.
-    - If Action3 (Run Script) is used, SilentLauncher.exe is downloaded to execute the script silently.
+    - SilentLauncher.exe is not downloaded by this script; SYSTEM stages a verified copy for the user.
 
 .LINK
     https://github.com/imabdk/Toast-Notification-Script
@@ -68,16 +77,18 @@ $ConfirmPreference = 'None'
 #region variables
 $scriptVersion = '4.0'
 $scriptRootPath = Split-Path -Parent -Path $MyInvocation.MyCommand.Definition
-$customScriptsPath = '{0}\_Automation\Script\New-ToastNotification' -f $env:ProgramData
+$customScriptsPath = Split-Path -Parent -Path $scriptRootPath
 $silentLauncherName = 'SilentLauncher'
-$silentLauncherPath = '{0}\{1}.exe' -f $customScriptsPath, $silentLauncherName
-$baseUrl = 'https://contentrepo.net/repo'
-$silentLauncherUrl = '{0}/app/{1}.exe' -f $baseUrl, $silentLauncherName
+$silentLauncherPath = '{0}\_Automation\App\{1}\{1}.exe' -f $env:LOCALAPPDATA, $silentLauncherName
+if (-not (Test-Path -Path $silentLauncherPath)) {
+    $silentLauncherPath = '{0}\{1}.exe' -f $customScriptsPath, $silentLauncherName
+}
+$powerShellPath = '{0}\System32\WindowsPowerShell\v1.0\powershell.exe' -f $env:windir
 $registryPath = 'HKCU:\SOFTWARE\ToastNotificationScript'
 $defaultUserCulture = 'en-US'
 $logoImageTemp = '{0}\ToastLogoImage.jpg' -f $customScriptsPath
 $heroImageTemp = '{0}\ToastHeroImage.jpg' -f $customScriptsPath
-$imagesPath = 'file:///{0}/New-ToastNotification/Images' -f $customScriptsPath
+$imagesPath = ([System.Uri]('{0}\Images' -f $scriptRootPath)).AbsoluteUri
 $learnMoreLogPath = '{0}\learn-more.txt' -f $customScriptsPath
 #endregion
 
@@ -419,7 +430,8 @@ function Write-CustomActionRegistry {
     .PARAMETER ActionType
         The type of action to register (for example ToastReboot).
     .PARAMETER RegCommandPath
-        The path where the command script is located. Defaults to the custom scripts path.
+        The path where the command script is located. Defaults to the custom scripts path. The protocol
+        runs the command script through SilentLauncher.exe, or directly when SilentLauncher.exe is missing.
     .EXAMPLE
         Write-CustomActionRegistry -ActionType 'ToastReboot'
         Registers the ToastReboot protocol.
@@ -440,13 +452,15 @@ function Write-CustomActionRegistry {
         New-ItemProperty -LiteralPath ('HKCU:\Software\Classes\{0}' -f $ActionType) -Name 'URL Protocol' -Value '' -PropertyType String -Force -ErrorAction SilentlyContinue | Out-Null
         New-ItemProperty -LiteralPath ('HKCU:\Software\Classes\{0}' -f $ActionType) -Name '(default)' -Value ('URL:{0} Protocol' -f $ActionType) -PropertyType String -Force -ErrorAction SilentlyContinue | Out-Null
 
-        $silentLauncherPath = '{0}\SilentLauncher.exe' -f $RegCommandPath
         $cmdFilePath = '{0}\{1}.cmd' -f $RegCommandPath, $ActionType
 
-        if ($ActionType -eq 'ToastRunPSScript') {
-            $regCommandValue = '{0}{1}{0} -script {0}{2}{0} %1' -f [char]34, $silentLauncherPath, $cmdFilePath
-        } else {
+        if (Test-Path -Path $silentLauncherPath) {
             $regCommandValue = '{0}{1}{0} -script {0}{2}{0}' -f [char]34, $silentLauncherPath, $cmdFilePath
+        } else {
+            $regCommandValue = '{0}{1}{0}' -f [char]34, $cmdFilePath
+        }
+        if ($ActionType -eq 'ToastRunPSScript') {
+            $regCommandValue = '{0} %1' -f $regCommandValue
         }
 
         New-ItemProperty -LiteralPath ('HKCU:\Software\Classes\{0}\shell\open\command' -f $ActionType) -Name '(default)' -Value $regCommandValue -PropertyType String -Force -ErrorAction SilentlyContinue | Out-Null
@@ -512,7 +526,11 @@ function Write-CustomActionScript {
                 New-Item -Path $Path -Name $cmdFileName -Force -OutVariable pathInfo | Out-Null
                 $getCustomScriptPath = $pathInfo.FullName
 
-                $scriptContent = '{0} -script {1}{2}{1}' -f $silentLauncherPath, [char]34, $psScriptPath
+                $scriptContent = if (Test-Path -Path $silentLauncherPath) {
+                    '{0}{1}{0} -script {0}{2}{0}' -f [char]34, $silentLauncherPath, $psScriptPath
+                } else {
+                    '{0}{1}{0} -ExecutionPolicy Bypass -WindowStyle Hidden -File {0}{2}{0}' -f [char]34, $powerShellPath, $psScriptPath
+                }
 
                 if (-not [string]::IsNullOrEmpty($scriptContent)) {
                     Out-File -FilePath $getCustomScriptPath -InputObject $scriptContent -Encoding ASCII -Force
@@ -810,9 +828,9 @@ function ConvertTo-ToastImageUri {
         Converts a raw image reference into a URI usable by toast notifications.
     .DESCRIPTION
         Normalizes an image reference into a URI. If the value is already an http, https, or file URL
-        it is returned unchanged. If it resolves to an existing local file it is converted to a file URI.
-        Otherwise the value is treated as a file name and appended to a default folder URI. Empty or
-        whitespace input returns nothing.
+        it is returned unchanged. If it resolves to an existing local file it is converted to an escaped
+        file URI, so a profile path with spaces still works. Otherwise the value is treated as a file name
+        and appended to a default folder URI. Empty or whitespace input returns nothing.
     .PARAMETER Raw
         The image reference to convert. Accepts an http/https/file URL, a local file path, or a bare
         file name. Empty or whitespace input returns $null.
@@ -839,15 +857,13 @@ function ConvertTo-ToastImageUri {
     if ($Raw -match '^(https?|file)://') { return $Raw }
     if ($Raw -match '^([A-Za-z]:[\\/]|\\\\)') {
         if (Test-Path -LiteralPath $Raw) {
-            $p = (Resolve-Path -LiteralPath $Raw).Path -replace '\\', '/'
-            return $(if ($p -match '^//') { 'file:{0}' -f $p } else { 'file:///{0}' -f $p.TrimStart('/') })
+            return ([System.Uri](Resolve-Path -LiteralPath $Raw).ProviderPath).AbsoluteUri
         }
         Write-ToastLog -Level Warn -Message ('Image path not found on this machine; no image will be set: {0}' -f $Raw)
         return $null
     }
     if (Test-Path -LiteralPath $Raw) {
-        $p = (Resolve-Path -LiteralPath $Raw).Path -replace '\\', '/'
-        return $(if ($p -match '^//') { 'file:{0}' -f $p } else { 'file:///{0}' -f $p.TrimStart('/') })
+        return ([System.Uri](Resolve-Path -LiteralPath $Raw).ProviderPath).AbsoluteUri
     }
     return ('{0}/{1}' -f $DefaultFolderUri, $Raw)
 }
@@ -1173,19 +1189,10 @@ $learnMoreUrl = if ($action2 -match '^ToastLearnMore:') {
 }
 #endregion
 
-#region download silent launcher
-$silentLauncherAvailable = Test-Path -Path $silentLauncherPath
-if (-not $silentLauncherAvailable) {
-    Write-ToastLog -Message ('Downloading {0}.exe from {1}' -f $silentLauncherName, $silentLauncherUrl)
-    try {
-        Invoke-WebRequest -Uri $silentLauncherUrl -OutFile $silentLauncherPath -UseBasicParsing -ErrorAction Stop
-        Unblock-File -Path $silentLauncherPath -ErrorAction SilentlyContinue -Confirm:$false
-        $silentLauncherAvailable = Test-Path -Path $silentLauncherPath
-    } catch {
-        Write-ToastLog -Level Error -Message ('Failed to download SilentLauncher.exe. Reason: {0}' -f $_.Exception.Message)
-    }
-}
-if (-not $silentLauncherAvailable) {
+#region silent launcher
+if (Test-Path -Path $silentLauncherPath) {
+    Write-ToastLog -Message ('Using {0}' -f $silentLauncherPath)
+} else {
     Write-ToastLog -Level Warn -Message 'SilentLauncher.exe unavailable. Registering protocols against the .cmd files directly; a console window may flash'
 }
 #endregion
