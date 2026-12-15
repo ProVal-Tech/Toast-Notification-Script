@@ -75,7 +75,7 @@ $ConfirmPreference = 'None'
 #endregion
 
 #region variables
-$scriptVersion = '4.0'
+$scriptVersion = '4.1'
 $scriptRootPath = Split-Path -Parent -Path $MyInvocation.MyCommand.Definition
 $customScriptsPath = Split-Path -Parent -Path $scriptRootPath
 $silentLauncherName = 'SilentLauncher'
